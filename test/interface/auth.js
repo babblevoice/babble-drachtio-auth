@@ -518,6 +518,7 @@ opaque="${a._opaque}"`
     const server = new sipauth( false )
 
     const req = {
+      has: ( hdr ) => "from" == hdr.toLowerCase(),
       getParsedHeader: ( hdr ) => {
         if( "from" == hdr.toLowerCase() ) {
           return { uri: "sip:1013@pierrefouquet.babblevoice.com" }
@@ -547,5 +548,145 @@ opaque="${a._opaque}"`
     expect( /[,\s]{1}stale="?(.+?)[",\s]/.exec( history[ 0 ].options.headers[ "WWW-Authenticate" ] + "," )[ 1 ] ).to.equal( "false" )
     expect( /[,\s]{1}stale="?(.+?)[",\s]/.exec( history[ 1 ].options.headers[ "WWW-Authenticate" ] + "," )[ 1 ] ).to.equal( "true" )
     expect( /[,\s]{1}stale="?(.+?)[",\s]/.exec( history[ 2 ].options.headers[ "WWW-Authenticate" ] + "," )[ 1 ] ).to.equal( "false" )
+  } )
+
+  describe( "realm from the From header (SIP-305)", function() {
+
+    /**
+     * Run requestauth with this From URI and record what it sent.
+     * @param { string } fromuri
+     * @param { boolean } [ proxy ]
+     */
+    function challenge( fromuri, proxy = true ) {
+      const a = new sipauth( proxy )
+      const req = new srf.req()
+      const res = new srf.res()
+      req.setparsedheader( "from", { "params": { "tag": "kjhfwieh3" }, "uri": fromuri } )
+
+      const sent = []
+      res.onsend( ( code, msg ) => sent.push( { code, msg } ) )
+      const ret = a.requestauth( req, res )
+      return { a, req, ret, sent }
+    }
+
+    it( "a host with no dot gets 403 Unknown domain, not silence", function() {
+      /* as seen on gobo, 14/12/2026: a Yealink set up with domain "albanyhousemedical" */
+      const { a, ret, sent } = challenge( "sip:1014@albanyhousemedical" )
+
+      expect( ret ).to.be.false
+      expect( sent ).to.deep.equal( [ { code: 403, msg: "Unknown domain" } ] )
+      expect( a._realm ).to.be.undefined
+    } )
+
+    it( "a host with no dot gets 403 when challenging with 401 too", function() {
+      const { ret, sent } = challenge( "sip:1014@AlbanyHouseMedical;transport=udp", false )
+
+      expect( ret ).to.be.false
+      expect( sent ).to.deep.equal( [ { code: 403, msg: "Unknown domain" } ] )
+    } )
+
+    it( "a URI with no host we can use gets 403", function() {
+      for( const uri of [ "tel:+441234567890", "sip:1014@[2001:db8::1]", "sip:1014@bad_host.example.com",
+        "sip:1014@albanyhousemedical.", "sip:1014@example..com", "" ] ) {
+        const { ret, sent } = challenge( uri )
+        expect( ret, uri ).to.be.false
+        expect( sent, uri ).to.deep.equal( [ { code: 403, msg: "Unknown domain" } ] )
+      }
+    } )
+
+    it( "a 403 leaves the realm of an earlier challenge as it was", function() {
+      /* the callmanager re-challenges with the registrar's auth object on a
+         stale nonce: a bad From then must not wipe the realm the phone's
+         registration is using */
+      const a = new sipauth()
+      a._realm = "albanyhousemedical.babblevoice.com"
+      const req = new srf.req()
+      const res = new srf.res()
+      req.setparsedheader( "from", { "params": { "tag": "kjhfwieh3" }, "uri": "sip:1014@albanyhousemedical" } )
+
+      expect( a.requestauth( req, res ) ).to.be.false
+      expect( a._realm ).to.equal( "albanyhousemedical.babblevoice.com" )
+    } )
+
+    it( "no From header gets 400", function() {
+      const a = new sipauth()
+      const req = new srf.req()
+      const res = new srf.res()
+      delete req.parsedheaders.from
+
+      const sent = []
+      res.onsend( ( code, msg ) => sent.push( { code, msg } ) )
+
+      expect( a.requestauth( req, res ) ).to.be.false
+      expect( sent ).to.deep.equal( [ { code: 400, msg: undefined } ] )
+    } )
+
+    it( "a mixed-case host is challenged with all of it, in lower case", function() {
+      const { a, ret, sent } = challenge( "sip:1014@AlbanyHouseMedical.babblevoice.com" )
+
+      expect( ret ).to.be.true
+      expect( a._realm ).to.equal( "albanyhousemedical.babblevoice.com" )
+      expect( sent ).to.have.lengthOf( 1 )
+      expect( sent[ 0 ].code ).to.equal( 407 )
+      expect( sent[ 0 ].msg.headers[ "Proxy-Authenticate" ] )
+        .to.include( "Digest realm=\"albanyhousemedical.babblevoice.com\"," )
+    } )
+
+    it( "a mixed-case host can authenticate against its challenge", function() {
+      const { a, req, sent } = challenge( "sip:1014@AlbanyHouseMedical.Babblevoice.COM", false )
+      const challengeheader = sent[ 0 ].msg.headers[ "WWW-Authenticate" ]
+
+      /* the phone answers with the realm it was given */
+      const realm = /realm="([^"]+)"/.exec( challengeheader )[ 1 ]
+      const nonce = /nonce="([^"]+)"/.exec( challengeheader )[ 1 ]
+      const opaque = /opaque="([^"]+)"/.exec( challengeheader )[ 1 ]
+      expect( realm ).to.equal( "albanyhousemedical.babblevoice.com" )
+
+      const phone = new sipauth( false )
+      phone._nonce = nonce
+      const uri = "sip:albanyhousemedical.babblevoice.com"
+      const cnonce = "a1b2c3"
+      const nc = "00000001"
+      const secret = "sometestsecret"
+      req.msg.method = "REGISTER"
+      const response = phone.calcauthhash( "1014", secret, realm, uri, req.msg.method, cnonce, nc )
+
+      req.set( "Authorization", `Digest username="1014", realm="${realm}", nonce="${nonce}", uri="${uri}", ` +
+        `response="${response}", algorithm=MD5, cnonce="${cnonce}", opaque="${opaque}", qop=auth, nc=${nc}` )
+
+      expect( a.verifyauth( req, a.parseauthheaders( req ), secret ) ).to.be.true
+    } )
+
+    it( "takes the realm from the host, not a dotted user part", function() {
+      const { a, ret } = challenge( "sip:john.smith@example.com" )
+
+      expect( ret ).to.be.true
+      expect( a._realm ).to.equal( "example.com" )
+    } )
+
+    it( "leaves out port, parameters and headers", function() {
+      for( const uri of [
+        "sip:1000@Dummy.com:5060;transport=UDP",
+        "sips:1000@dummy.com;transport=tls",
+        "SIP:1000@dummy.com?subject=x",
+        "sip:dummy.com",
+        "SIP:Dummy.com",
+        "sip:1000@dummy.com.",
+        "sip:1000@dummy.com.:5060",
+        "sip:1000@dummy.com ",
+        "sip:1000:secret@dummy.com" ] ) {
+        const { a, ret } = challenge( uri )
+        expect( ret, uri ).to.be.true
+        expect( a._realm, uri ).to.equal( "dummy.com" )
+      }
+    } )
+
+    it( "accepts an IPv4 address, whatever its last octet", function() {
+      for( const ip of [ "13.42.100.68", "10.0.0.6" ] ) {
+        const { a, ret } = challenge( `sip:1014@${ip}:5060` )
+        expect( ret, ip ).to.be.true
+        expect( a._realm, ip ).to.equal( ip )
+      }
+    } )
   } )
 } )
