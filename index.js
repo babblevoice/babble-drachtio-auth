@@ -1,7 +1,29 @@
 
 const crypto = require( "crypto" )
 
-const domainnamere = /(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]/
+/*
+  The realm we challenge with is the host of the From URI, in lower case: two
+  or more dot-separated labels of letters, digits and hyphens, so a domain
+  name with at least one dot or an IPv4 address. A trailing dot
+  (example.com.) is dropped. The host is taken from after the "@", so a user
+  part with dots in it (john.smith@) is not mistaken for it.
+*/
+const urihostre = /^(?:sips?:)?(?:[^@]*@)?([^:;?>\s]+)/i
+const realmhostre = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+
+/**
+ * The realm to challenge a request from this URI with.
+ * @param { string } uri - e.g. sip:1000@Example.com:5060;transport=udp
+ * @returns { string | undefined } - the host in lower case, or undefined if it has no dot or is not a valid name
+ */
+function realmfromuri( uri ) {
+  if( "string" !== typeof uri ) return
+  const host = urihostre.exec( uri )
+  if( !host ) return
+  const realm = host[ 1 ].toLowerCase().replace( /\.$/, "" )
+  if( !realmhostre.test( realm ) ) return
+  return realm
+}
 
 /* digest components */
 const realmre = /[,\s]{1}realm="?(.+?)[",\s]/
@@ -127,11 +149,16 @@ class auth {
   } 
 
   /**
-   * Constructs a request header and sends with either 401 or 407
+   * Constructs a request header and sends with either 401 or 407.
+   * If no realm can be taken from the From header, it sends a final response
+   * instead: 400 if there is no From, 403 "Unknown domain" if its host has no
+   * dot (a phone set up with "example" rather than "example.babblevoice.com")
+   * or is not a domain name or IPv4 address.
+   * Either way the request has had its response.
    * @param { object } req - the req object passed into us from drachtio
    * @param { object } res - the res object passed into us from drachtio
    * @param { string } [ realm ] - optional - override the realm in the uri
-   *@returns { boolean } - did it send the request
+   * @returns { boolean } - true if it sent a challenge, false if it sent a 400 or 403
    */
   requestauth( req, res, realm ) {
 
@@ -143,9 +170,14 @@ class auth {
         return false
       }
       const from = req.getParsedHeader( "from" )
-      this._realm = domainnamere.exec( from.uri )
-      if( !this._realm || 0 === this._realm.length ) return false
-      this._realm = this._realm[ 0 ]
+      const fromrealm = realmfromuri( from && from.uri )
+      if( !fromrealm ) {
+        /* Without a reply the phone retransmits until it times out, which
+           looks like a network fault rather than a mistyped domain. */
+        res.send( 403, "Unknown domain" )
+        return false
+      }
+      this._realm = fromrealm
     }
 
     let code = 401
