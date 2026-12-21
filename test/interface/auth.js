@@ -347,7 +347,13 @@ opaque="${a._opaque}"`
 
   } )
 
-  it( "don't increment nc", async function() {
+  /**
+   * Answer a fresh server's challenge with nc 1, then send the same nc again
+   * with another cnonce, signed with secondpassword.
+   * @param { string } secondpassword
+   * @returns { Promise< object > } what the second request did to the server
+   */
+  async function repeatnc( secondpassword ) {
     const client = new sipauth()
     const server = new sipauth()
 
@@ -383,27 +389,59 @@ opaque="${a._opaque}"`
     authentication.response = client.calcauthhash( "bob", password, authentication.realm, req.msg.uri, req.msg.method, authentication.cnonce, authentication.nc )
 
     expect( server.verifyauth( req, authentication, password ) ).to.be.true
+    const firstnonce = server._nonce
+    const firstopaque = server._opaque
 
     /* change cnonce but not nc */
     authentication.cnonce = "b"
     authentication.nc = "0000001"
-    authentication.response = client.calcauthhash( authentication.username, password, authentication.realm, req.msg.uri, req.msg.method, authentication.cnonce, authentication.nc )
+    authentication.response = client.calcauthhash( authentication.username, secondpassword, authentication.realm, req.msg.uri, req.msg.method, authentication.cnonce, authentication.nc )
 
-    expect( server.verifyauth( req, authentication, password ) ).to.be.false
+    const verified = server.verifyauth( req, authentication, password )
+    const stale = server.stale
+    const nc = server._nc
 
+    requeststring = ""
     server.requestauth( req, res )
     expect( requeststring ).to.be.a( "string" )
     expect( requeststring ).to.include( "Digest realm=\"dummy.com\"" )
     expect( requeststring ).to.include( "algorithm=MD5" )
     expect( requeststring ).to.include( "qop=\"auth\"" )
-    expect( requeststring ).to.include( "nonce=" )
-    expect( requeststring ).to.include( "opaque=" )
-    expect( requeststring ).to.include( "stale=false" )
+    expect( requeststring ).to.include( `nonce="${server._nonce}"` )
+    expect( requeststring ).to.include( `opaque="${server._opaque}"` )
 
-    expect( server._nc ).to.equal( 2 )
-    expect( client._nonce ).to.equal( server._nonce )
-    expect( client._opaque ).to.equal( server._opaque )
+    return {
+      verified, stale, nc, requeststring,
+      "newnonce": server._nonce !== firstnonce,
+      "newopaque": server._opaque !== firstopaque
+    }
+  }
 
+  it( "don't increment nc, wrong password: refused, nonce kept", async function() {
+    const r = await repeatnc( "wrong" )
+
+    expect( r.verified ).to.be.false
+    expect( r.stale ).to.be.false
+    expect( r.requeststring ).to.include( "stale=false" )
+    expect( r.nc ).to.equal( 2 )
+    expect( r.newnonce ).to.be.false
+    expect( r.newopaque ).to.be.false
+  } )
+
+  it( "don't increment nc, right password: refused, but stale with a new nonce (SIP-329)", async function() {
+    /* Some phones (Grandstream HT801) send the same nc on every refresh. The
+       digest is right, so it knows the password: ask again with a new nonce
+       and stale=true, so it signs again without asking anyone, rather than be
+       refused as if the password were wrong. The request itself still fails:
+       a replay gets nothing but a challenge it cannot answer. */
+    const r = await repeatnc( "123" )
+
+    expect( r.verified ).to.be.false
+    expect( r.stale ).to.be.true
+    expect( r.requeststring ).to.include( "stale=true" )
+    expect( r.nc ).to.equal( 1 )
+    expect( r.newnonce ).to.be.true
+    expect( r.newopaque ).to.be.true
   } )
 
   it( "sipp auth test - captured", async function() {

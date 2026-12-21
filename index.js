@@ -381,7 +381,10 @@ class auth {
            just insist there is one */
         if( "" == authorization.cnonce ) return false
         /* To prevent replay protection we insist nc is incremented */
-        if( incomingnc < this._nc ) return false
+        if( incomingnc < this._nc ) {
+          this.#staleifright( req, authorization, password )
+          return false
+        }
       }
 
       if( this._nonceuses > this._maxcnonces ) {
@@ -395,6 +398,27 @@ class auth {
       console.error( e )
     }
     return false
+  }
+
+  /**
+   * An nc we have already seen: a replay, or a phone that doesn't count nc
+   * (some send the same nc on every refresh). If the digest is right whoever
+   * sent it knows the password and only needs a new nonce, so mark us stale:
+   * the caller challenges again with stale=true rather than refusing it as a
+   * wrong password. A wrong digest is refused as before, and changes nothing.
+   * @param { object } req - the req object passed into us from drachtio
+   * @param { object } authorization
+   * @param { string } password
+   */
+  #staleifright( req, authorization, password ) {
+    const expected = this.calcauthhash( authorization.username,
+      password, this._realm,
+      authorization.uri,
+      req.msg.method,
+      authorization.cnonce,
+      authorization.nc )
+
+    if( authorization.response === expected ) this.stale = true
   }
 
   /**
